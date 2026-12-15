@@ -27,8 +27,8 @@ from analytics.qualifying_hours import compute_qualifying_hours, recompute_with_
 from models.promotion import VideoPromotionMetrics, make_metrics
 from services.google_ads import GoogleAdsCSVAdapter
 
-_YPP_WATCH_HOURS_THRESHOLD = 3_000
-_BONUS_THRESHOLD = 4_000  # 12-month growth target
+_ROLLING_TARGET_HOURS = 4_000
+_ROLLING_WINDOW_DAYS = 365
 NO_PROMOTION_DATA_MESSAGE = (
     "No promotion data loaded — all non-Shorts watch hours are counting as "
     "qualifying. Upload a Promotion CSV in the sidebar to subtract "
@@ -192,6 +192,7 @@ def _cumulative_snapshot_deltas(
     group_columns: list[str],
     value_columns: list[str],
     start: date,
+    include_initial_snapshot: bool = False,
 ) -> pd.DataFrame:
     """Convert cumulative snapshots to non-negative increments within a window."""
     if frame.empty:
@@ -211,9 +212,10 @@ def _cumulative_snapshot_deltas(
         # as a new high is observed, even if the latest snapshot is itself mid-dip.
         result[column] = result.groupby(group_columns)[column].cummax()
         delta = result.groupby(group_columns)[column].diff()
-        # A first snapshot with no pre-window baseline is a lifetime value, not an
-        # increment — exclude it until a later snapshot supplies an observable delta.
-        result[column] = delta.clip(lower=0.0).fillna(0.0)
+        # For rolling boundary subtraction, include the initial lifetime balance at
+        # its first observed date. The weekly activity chart only uses observed deltas.
+        initial = result[column] if include_initial_snapshot else 0.0
+        result[column] = delta.clip(lower=0.0).fillna(initial)
     return result[result["metric_date"] >= pd.Timestamp(start)]
 
 
@@ -419,6 +421,31 @@ def _build_real_metrics(
     return compute_efficiency_scores(corrected)
 
 
+def _read_watch_time_exclusions(
+    db_path: Path, channel: str, as_of: date
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    adv = _db_query(str(db_path),
+        "SELECT metric_date, video_id, estimated_minutes_watched FROM "
+        "video_traffic_source_metrics WHERE channel=? AND traffic_source_type='ADVERTISING' "
+        "AND metric_date<=? ORDER BY video_id, metric_date",
+        (channel, as_of.isoformat()))
+    shorts = _db_query(str(db_path),
+        "SELECT d.metric_date, d.video_id, d.estimated_minutes_watched "
+        "FROM daily_video_metrics d JOIN videos v ON v.channel=d.channel AND v.video_id=d.video_id "
+        "WHERE d.channel=? AND d.metric_date<=? AND v.duration_seconds>0 "
+        "AND v.duration_seconds<=180 ORDER BY d.video_id, d.metric_date",
+        (channel, as_of.isoformat()))
+    short_adv = _db_query(str(db_path),
+        "SELECT d.metric_date, d.video_id, d.estimated_minutes_watched "
+        "FROM video_traffic_source_metrics d JOIN videos v "
+        "ON v.channel=d.channel AND v.video_id=d.video_id WHERE d.channel=? "
+        "AND d.metric_date<=? AND d.traffic_source_type='ADVERTISING' "
+        "AND v.duration_seconds>0 AND v.duration_seconds<=180 "
+        "ORDER BY d.video_id, d.metric_date",
+        (channel, as_of.isoformat()))
+    return adv, shorts, short_adv
+
+
 def _build_real_timeseries(
     db_path: Path,
     channel: str,
@@ -443,25 +470,7 @@ def _build_real_timeseries(
         return pd.DataFrame()
 
     df["metric_date"] = pd.to_datetime(df["metric_date"])
-    adv = _db_query(str(db_path),
-        "SELECT metric_date, video_id, estimated_minutes_watched FROM "
-        "video_traffic_source_metrics WHERE channel=? AND traffic_source_type='ADVERTISING' "
-        "AND metric_date<=? ORDER BY video_id, metric_date",
-        (channel, effective_as_of.isoformat()))
-    shorts = _db_query(str(db_path),
-        "SELECT d.metric_date, d.video_id, d.estimated_minutes_watched "
-        "FROM daily_video_metrics d JOIN videos v ON v.channel=d.channel AND v.video_id=d.video_id "
-        "WHERE d.channel=? AND d.metric_date<=? AND v.duration_seconds>0 "
-        "AND v.duration_seconds<=180 ORDER BY d.video_id, d.metric_date",
-        (channel, effective_as_of.isoformat()))
-    short_adv = _db_query(str(db_path),
-        "SELECT d.metric_date, d.video_id, d.estimated_minutes_watched "
-        "FROM video_traffic_source_metrics d JOIN videos v "
-        "ON v.channel=d.channel AND v.video_id=d.video_id WHERE d.channel=? "
-        "AND d.metric_date<=? AND d.traffic_source_type='ADVERTISING' "
-        "AND v.duration_seconds>0 AND v.duration_seconds<=180 "
-        "ORDER BY d.video_id, d.metric_date",
-        (channel, effective_as_of.isoformat()))
+    adv, shorts, short_adv = _read_watch_time_exclusions(db_path, channel, effective_as_of)
 
     if not daily_metrics_are_increments:
         adv = _cumulative_snapshot_deltas(
@@ -821,8 +830,6 @@ def _chart_qualifying_line(ts: pd.DataFrame) -> None:
     if ts.empty:
         st.info("No time-series data available.")
         return
-    ts = ts.copy()
-    ts["cumulative_qualifying"] = ts["qualifying_hours"].cumsum()
     fig = go.Figure()
     fig.add_scatter(
         x=ts["week"], y=ts["qualifying_hours"],
@@ -830,21 +837,12 @@ def _chart_qualifying_line(ts: pd.DataFrame) -> None:
         mode="lines+markers",
         line=dict(color="#4C78A8", width=2),
     )
-    fig.add_scatter(
-        x=ts["week"], y=ts["cumulative_qualifying"],
-        name="Cumulative Qualifying Hours",
-        mode="lines",
-        line=dict(color="#F58518", width=2, dash="dot"),
-        yaxis="y2",
-    )
     fig.update_layout(
-        title="Estimated Qualifying Hours Over Time",
+        title="Estimated Qualifying Hours Earned Each Week",
         xaxis_title="Week",
-        yaxis=dict(title="Weekly Hours"),
-        yaxis2=dict(title="Cumulative Hours", overlaying="y", side="right"),
+        yaxis_title="Weekly Hours",
         height=380,
         hovermode="x unified",
-        legend=dict(orientation="h", y=1.02),
     )
     st.plotly_chart(fig, use_container_width=True)
 
@@ -987,187 +985,184 @@ def _render_promotion_impact(metrics: list[VideoPromotionMetrics]) -> None:
 # Projections
 # ---------------------------------------------------------------------------
 
-def _render_projections(
-    db_path: Path,
-    qual_ratio: float,
-    channel: str,
+def _rolling_watch_time(
+    channel_minutes: pd.DataFrame,
+    exclusions: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame],
+    as_of: date,
     *,
-    as_of: date | None = None,
+    daily_metrics_are_increments: bool,
+) -> pd.DataFrame:
+    """Daily 365-day balances, including the future runoff of recorded watch time."""
+    if channel_minutes.empty:
+        return pd.DataFrame()
+
+    columns = ("total_hours", "advertising_hours", "shorts_hours", "shorts_advertising_hours")
+    frames = (channel_minutes, *exclusions)
+    daily_minutes = {}
+    for column, frame in zip(columns, frames):
+        if frame.empty:
+            continue
+        frame = frame.copy()
+        frame["metric_date"] = pd.to_datetime(frame["metric_date"])
+        if column != "total_hours" and not daily_metrics_are_increments:
+            frame = _cumulative_snapshot_deltas(
+                frame,
+                group_columns=["video_id"],
+                value_columns=["estimated_minutes_watched"],
+                start=frame["metric_date"].min().date(),
+                include_initial_snapshot=True,
+            )
+        daily_minutes[column] = frame.groupby("metric_date")["estimated_minutes_watched"].sum()
+
+    daily = pd.DataFrame(daily_minutes)
+    end = pd.Timestamp(as_of) + pd.Timedelta(days=_ROLLING_WINDOW_DAYS)
+    dates = pd.date_range(daily.index.min(), end)
+    rolling = (
+        daily.reindex(index=dates, columns=columns)
+        .fillna(0.0)
+        .rolling(_ROLLING_WINDOW_DAYS, min_periods=1)
+        .sum()
+        / 60.0
+    )
+    # Paid Shorts are already included in the advertising deduction.
+    rolling["organic_shorts_hours"] = (
+        rolling["shorts_hours"] - rolling["shorts_advertising_hours"]
+    ).clip(lower=0.0)
+    rolling["qualifying_hours"] = (
+        rolling["total_hours"] - rolling["advertising_hours"] - rolling["organic_shorts_hours"]
+    ).clip(lower=0.0)
+    first_report = pd.to_datetime(channel_minutes["metric_date"]).min()
+    return rolling.loc[first_report:]
+
+
+def _render_rolling_projection(
+    rolling: pd.DataFrame, channel_minutes: pd.DataFrame, as_of: date
 ) -> None:
-    """Show projected qualifying hours under three rate scenarios."""
-    import datetime as _dt
-    import numpy as np
+    today = pd.Timestamp(as_of)
+    window_start = today - pd.Timedelta(days=_ROLLING_WINDOW_DAYS - 1)
+    actual = rolling.loc[window_start:today, "qualifying_hours"]
+    remaining = rolling.loc[today:, "qualifying_hours"]
+    future_days = (remaining.index - today).days
 
-    today = as_of or _dt.date.today()
-
-    # Current cumulative qualifying hours over the trailing 365 days — matches YPP's
-    # actual rolling-window rule. While the channel is younger than 365 days this equals
-    # its full history; once it passes the 1-year mark, an unbounded SUM would keep
-    # counting hours YouTube has already rolled off the eligibility window.
-    year_cutoff = (today - _dt.timedelta(days=364)).isoformat()
-    cur_row = _db_query(str(db_path),
-        "SELECT SUM(estimated_minutes_watched)/60.0 AS hrs, "
-        "COUNT(*) AS days FROM daily_channel_metrics WHERE channel = ? "
-        "AND metric_date BETWEEN ? AND ?",
-        (channel, year_cutoff, today.isoformat()))
-    current_total = float(cur_row["hrs"].iloc[0] or 0) if not cur_row.empty else 0.0
-    channel_days = int(cur_row["days"].iloc[0] or 1) if not cur_row.empty else 1
-    current_qualifying = current_total * qual_ratio
-
-    def _avg_rate(lookback_days: int) -> float:
-        cutoff = (today - _dt.timedelta(days=lookback_days - 1)).isoformat()
-        r = _db_query(str(db_path),
-            "SELECT AVG(estimated_minutes_watched)/60.0 AS d "
-            "FROM daily_channel_metrics WHERE metric_date BETWEEN ? AND ? AND channel = ?",
-            (cutoff, today.isoformat(), channel))
-        return float(r["d"].iloc[0] or 0) if not r.empty else 0.0
-
-    rate_30d = _avg_rate(30) * qual_ratio    # recent (last 30 days)
-    rate_90d = _avg_rate(90) * qual_ratio    # medium-term (last 90 days)
-    rate_life = (current_total / max(channel_days, 1)) * qual_ratio  # trailing-year avg
-
-    if rate_life <= 0:
-        st.info("Not enough history to project qualifying hours.")
-        return
-
-    st.subheader("Qualifying Hours Projection")
-
-    # Rate comparison table
-    rc1, rc2, rc3 = st.columns(3)
-    rc1.metric(
-        "Conservative (Trailing-Year Avg)",
-        f"{rate_life:.1f} qualifying hrs/day",
-        delta=f"{rate_life * 30:.0f} hrs / month",
-        delta_color="off",
-        help=f"Based on {channel_days} days in the trailing-year window. "
-             "Best estimate if growth has plateaued.",
-    )
-    rc2.metric(
-        "Moderate (Last 90 Days)",
-        f"{rate_90d:.1f} qualifying hrs/day",
-        delta=f"{rate_90d * 30:.0f} hrs / month",
-        delta_color="off",
-        help="Smooths out short-term spikes. A reasonable middle ground.",
-    )
-    rc3.metric(
-        "Optimistic (Last 30 Days)",
-        f"{rate_30d:.1f} qualifying hrs/day",
-        delta=f"{rate_30d * 30:.0f} hrs / month",
-        delta_color="off",
-        help="Reflects your most recent growth pace. Could reflect subscriber "
-             "flywheel effects OR a temporary spike in promotion spend.",
-    )
-
-    # Gap explanation
-    if rate_30d > rate_life * 1.1:
-        accel_pct = (rate_30d / rate_life - 1) * 100
-        st.info(
-            f"Your recent rate ({rate_30d:.1f} qualifying hrs/day) is **{accel_pct:.0f}% faster** "
-            f"than your trailing-year average ({rate_life:.1f} hrs/day). This likely reflects a mix of "
-            f"subscriber growth (more organic reach per video), recent promotion spend, "
-            f"and natural channel momentum. The Conservative line accounts for the possibility "
-            f"that some of this acceleration is temporary.",
-            icon="📈",
-        )
-
-    # Scenario milestones — 3,000 hr YPP threshold
-    st.markdown("**Days to YPP threshold (3,000 hrs) by scenario**")
-    mil1, mil2, mil3 = st.columns(3)
-    for col, rate, label in [
-        (mil1, rate_life, "Conservative"),
-        (mil2, rate_90d, "Moderate"),
-        (mil3, rate_30d, "Optimistic"),
-    ]:
-        if current_qualifying >= _YPP_WATCH_HOURS_THRESHOLD:
-            col.metric(label, "Already reached ✅")
-        elif rate <= 0:
-            col.metric(label, "—")
-        else:
-            days_left = (_YPP_WATCH_HOURS_THRESHOLD - current_qualifying) / rate
-            target = today + _dt.timedelta(days=int(days_left))
-            col.metric(
-                label,
-                f"{int(days_left)} days",
-                delta=target.strftime("%b %d, %Y"),
-                delta_color="off",
-            )
-
-    # Scenario milestones — 4,000 hr 12-month growth target
-    st.markdown("**Days to 12-month target (4,000 hrs) by scenario**")
-    bon1, bon2, bon3 = st.columns(3)
-    for col, rate, label in [
-        (bon1, rate_life, "Conservative"),
-        (bon2, rate_90d, "Moderate"),
-        (bon3, rate_30d, "Optimistic"),
-    ]:
-        if current_qualifying >= _BONUS_THRESHOLD:
-            col.metric(label, "Already reached ✅")
-        elif rate <= 0:
-            col.metric(label, "—")
-        else:
-            days_left = (_BONUS_THRESHOLD - current_qualifying) / rate
-            target = today + _dt.timedelta(days=int(days_left))
-            col.metric(
-                label,
-                f"{int(days_left)} days",
-                delta=target.strftime("%b %d, %Y"),
-                delta_color="off",
-            )
-
-    # Projection chart — all three scenarios
-    future_days = np.arange(0, 366)
-    future_dates = [today + _dt.timedelta(days=int(d)) for d in future_days]
-
+    st.subheader("Rolling 12-Month Watch Hours")
     fig = go.Figure()
+    fig.add_scatter(
+        x=actual.index,
+        y=actual,
+        name="Estimated qualifying hours",
+        mode="lines",
+        line=dict(color="#4C78A8", width=3),
+    )
+
+    current_total = rolling.at[today, "total_hours"]
+    qualifying_share = actual.iloc[-1] / current_total if current_total > 0 else 0.0
+    metric_dates = pd.to_datetime(channel_minutes["metric_date"])
+    reported_through = metric_dates.max()
     scenarios = [
-        ("Conservative (Trailing Year)", rate_life, "#F58518", "dash"),
-        ("Moderate (90-day)", rate_90d, "#4C78A8", "dot"),
-        ("Optimistic (30-day)", rate_30d, "#54A24B", "solid"),
+        ("Trailing 12-month pace", _ROLLING_WINDOW_DAYS, "#F58518", "dash"),
+        ("90-day pace", 90, "#54A24B", "dot"),
+        ("30-day pace", 30, "#B279A2", "dashdot"),
     ]
-    for name, rate, color, dash in scenarios:
+    for name, days, color, dash in scenarios:
+        start = reported_through - pd.Timedelta(days=days - 1)
+        reported_minutes = channel_minutes.loc[
+            metric_dates >= start, "estimated_minutes_watched"
+        ]
+        covered_days = (reported_through - max(start, metric_dates.min())).days + 1
+        daily_rate = reported_minutes.sum() / (60 * covered_days) * qualifying_share
         fig.add_scatter(
-            x=future_dates,
-            y=current_qualifying + rate * future_days,
-            name=name,
+            x=remaining.index,
+            y=remaining + daily_rate * future_days,
+            name=f"{name} ({daily_rate:.1f} hrs/day)",
             mode="lines",
             line=dict(color=color, width=2, dash=dash),
         )
+
     fig.add_hline(
-        y=_YPP_WATCH_HOURS_THRESHOLD,
+        y=_ROLLING_TARGET_HOURS,
         line=dict(color="#E45756", width=2, dash="dash"),
-        annotation_text="YPP 3,000 hr threshold",
+        annotation_text="4,000-hour target",
         annotation_position="top left",
     )
-    fig.add_hline(
-        y=_BONUS_THRESHOLD,
-        line=dict(color="#F58518", width=2, dash="dash"),
-        annotation_text="4,000 hr 12-month target",
-        annotation_position="top left",
-    )
-    for days in [30, 90, 180, 365]:
-        fig.add_vline(
-            x=str(today + _dt.timedelta(days=days)),
-            line=dict(color="rgba(255,255,255,0.15)", width=1, dash="dot"),
-        )
     fig.update_layout(
-        title="Projected Qualifying Watch Hours — Three Scenarios",
         xaxis_title="Date",
-        yaxis_title="Cumulative Qualifying Hours",
-        height=400,
+        yaxis_title="Estimated qualifying hours in the last 365 days",
+        height=420,
         hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        legend=dict(orientation="h", y=1.02),
     )
     st.plotly_chart(fig, use_container_width=True)
     st.caption(
-        f"Current qualifying hours: **{current_qualifying:,.0f} hrs** (total {current_total:,.0f} hrs × "
-        f"{qual_ratio * 100:.0f}% qualifying ratio). All scenarios assume constant promotion spend and "
-        f"content cadence. Excludes Shorts (not counted by YouTube for YPP)."
+        "Each projection drops recorded hours as they age out of the 365-day window and "
+        "adds new hours at the selected pace. Recent watch time is converted to qualifying "
+        "hours using the qualifying share from the current 365-day window."
     )
 
 
 # ---------------------------------------------------------------------------
 # Main render function
 # ---------------------------------------------------------------------------
+
+def _render_rolling_watch_hours(
+    db_path: Path,
+    channel: str,
+    as_of: date,
+    *,
+    fixed_data_source: bool,
+    daily_metrics_are_increments: bool,
+) -> None:
+    channel_minutes = _db_query(
+        str(db_path),
+        "SELECT metric_date, estimated_minutes_watched FROM daily_channel_metrics "
+        "WHERE channel = ? AND metric_date <= ? ORDER BY metric_date",
+        (channel, as_of.isoformat()),
+    )
+    if channel_minutes.empty:
+        st.info("No daily watch time is available for the rolling window.")
+        return
+
+    exclusions = _read_watch_time_exclusions(db_path, channel, as_of)
+    rolling = _rolling_watch_time(
+        channel_minutes,
+        exclusions,
+        as_of,
+        daily_metrics_are_increments=daily_metrics_are_increments,
+    )
+    current = rolling.loc[pd.Timestamp(as_of)]
+    qualifying = current["qualifying_hours"]
+    buffer = qualifying - _ROLLING_TARGET_HOURS
+    window_start = as_of - timedelta(days=_ROLLING_WINDOW_DAYS - 1)
+    data_through = date.fromisoformat(channel_minutes["metric_date"].iloc[-1])
+
+    st.subheader("4,000-Hour Rolling Target")
+    st.caption(
+        f"Window: {window_start:%b %d, %Y} to {as_of:%b %d, %Y} · "
+        f"Daily watch time reported through {data_through:%b %d, %Y}"
+    )
+    total, target, margin = st.columns(3)
+    total.metric("Est. Qualifying Hours (365 Days)", f"{qualifying:,.1f} hrs")
+    target.metric("Rolling Target", f"{_ROLLING_TARGET_HOURS:,} hrs")
+    margin.metric(
+        "Buffer Above Target" if buffer >= 0 else "Hours Below Target",
+        f"{abs(buffer):,.1f} hrs",
+    )
+
+    with st.expander("Watch time calculation"):
+        total_col, ads_col, shorts_col = st.columns(3)
+        total_col.metric("Total Watch Hours", f"{current['total_hours']:,.1f} hrs")
+        ads_col.metric("Advertising Excluded", f"{current['advertising_hours']:,.1f} hrs")
+        shorts_col.metric("Organic Shorts Excluded", f"{current['organic_shorts_hours']:,.1f} hrs")
+        st.caption("The Shorts deduction uses the dashboard’s video-duration estimate.")
+
+    if fixed_data_source:
+        st.caption("Based on simulated watch-time data.")
+    else:
+        if exclusions[0].empty:
+            st.warning("Advertising watch time is unavailable. The qualifying estimate may be high.")
+        st.caption("Use YouTube Studio → Earn for the official qualified public watch-hours count.")
+
+    _render_rolling_projection(rolling, channel_minutes, as_of)
+
 
 def render(
     db_path: Path,
@@ -1257,157 +1252,15 @@ def render(
     elif not has_real_data:
         st.info(empty_copy)
 
-    # --- YPP progress (live data only) ---
+    # --- Rolling watch hours (live data only) ---
     if source_mode == "Live Data" and has_real_data:
-        total_365 = _get_qualifying_hours_last_365(
-            db_path, channel, as_of=effective_as_of
-        )
-        adv_hours, has_adv_data = _get_advertising_watch_hours(
+        _render_rolling_watch_hours(
             db_path,
             channel,
-            as_of=effective_as_of,
+            effective_as_of,
+            fixed_data_source=fixed_data_source,
             daily_metrics_are_increments=daily_metrics_are_increments,
         )
-        shorts_hours = _get_shorts_watch_hours(
-            db_path,
-            channel,
-            as_of=effective_as_of,
-            daily_metrics_are_increments=daily_metrics_are_increments,
-        )
-        earliest, latest = _get_db_date_range(
-            db_path, channel, as_of=effective_as_of
-        )
-        est_qualifying = max(total_365 - adv_hours - shorts_hours, 0.0) if has_adv_data else max(total_365 - shorts_hours, 0.0)
-
-        st.subheader("YouTube Partner Program Progress")
-
-        if has_adv_data:
-            source_label = "SIMULATED" if fixed_data_source else "API_ACTUAL"
-            ypp_col1, ypp_col2, ypp_col3, ypp_col4, ypp_col5 = st.columns(5)
-            ypp_col1.metric(
-                "Total Watch Hours",
-                f"{total_365:,.0f} hrs",
-                delta=f"{earliest} → {latest}" if earliest else None,
-                delta_color="off",
-                help="Sum of daily_channel_metrics — includes Shorts and paid promotion.",
-            )
-            ypp_col2.metric(
-                "Promotion (ADVERTISING)",
-                f"−{adv_hours:,.0f} hrs",
-                delta=source_label,
-                delta_color="off",
-                help="Sum of insightTrafficSourceType=ADVERTISING minutes watched / 60 "
-                     "across all videos in the trailing 365-day window. These hours do not count toward YPP.",
-            )
-            ypp_col3.metric(
-                "Shorts (excluded)",
-                f"−{shorts_hours:,.0f} hrs",
-                delta_color="off",
-                help="Watch hours on videos ≤180s in the trailing 365-day window. Shorts never count "
-                     "toward the YPP watch-hours requirement, promoted or not.",
-            )
-            ypp_col4.metric(
-                "Est. Qualifying Hours",
-                f"{est_qualifying:,.0f} hrs",
-                help="Total watch hours minus ADVERTISING watch hours minus Shorts watch hours.",
-            )
-            ypp_col5.metric(
-                "YPP Threshold",
-                f"{_YPP_WATCH_HOURS_THRESHOLD:,} hrs",
-                help="YouTube Partner Program requires 3,000 valid public watch hours in the last 365 days.",
-            )
-            st.progress(min(est_qualifying / _YPP_WATCH_HOURS_THRESHOLD, 1.0))
-            if fixed_data_source:
-                st.caption(
-                    f"Simulated qualifying = {total_365:,.0f} total − {adv_hours:,.0f} "
-                    f"promotion − {shorts_hours:,.0f} Shorts = **{est_qualifying:,.0f} hrs**."
-                )
-            else:
-                st.caption(
-                    f"Est. qualifying = {total_365:,.0f} total − {adv_hours:,.0f} ADVERTISING − {shorts_hours:,.0f} Shorts "
-                    f"= **{est_qualifying:,.0f} hrs** (API_ACTUAL). Verify in **YouTube Studio → Earn** — YouTube's own "
-                    "eligibility figure may still differ (e.g. Content ID claims, reused/duplicate content)."
-                )
-
-            st.markdown("---")
-            st.markdown("**12-Month Growth Target: 4,000 hrs**")
-            bon_c1, bon_c2, bon_c3 = st.columns(3)
-            bon_c1.metric(
-                "Est. Qualifying Hours",
-                f"{est_qualifying:,.0f} hrs",
-            )
-            bon_c2.metric(
-                "12-Month Target",
-                f"{_BONUS_THRESHOLD:,} hrs",
-                help="Internal growth target: reach 4,000 qualifying watch hours to build a stronger catalog buffer above the YPP minimum.",
-            )
-            _gap_4k = max(_BONUS_THRESHOLD - est_qualifying, 0.0)
-            bon_c3.metric(
-                "Gap to Target",
-                f"{_gap_4k:,.0f} hrs remaining" if _gap_4k > 0 else "Target reached ✅",
-            )
-            st.progress(min(est_qualifying / _BONUS_THRESHOLD, 1.0))
-        else:
-            ypp_col1, ypp_col2, ypp_col3, ypp_col4 = st.columns(4)
-            ypp_col1.metric(
-                "Total Watch Hours (DB)",
-                f"{total_365:,.0f} hrs",
-                delta=f"covers {earliest} → {latest}" if earliest else None,
-                delta_color="off",
-                help="Sum of daily_channel_metrics.",
-            )
-            ypp_col2.metric(
-                "Shorts (excluded)",
-                f"−{shorts_hours:,.0f} hrs",
-                delta_color="off",
-                help="Watch hours on videos ≤180s in the trailing 365-day window. Shorts never count "
-                     "toward the YPP watch-hours requirement.",
-            )
-            ypp_col3.metric(
-                "Est. Qualifying Hours",
-                f"{est_qualifying:,.0f} hrs",
-                help="Total watch hours minus Shorts watch hours. No ADVERTISING data yet, "
-                     "so promotion watch time is not netted out — this will overstate "
-                     "qualifying hours for any promoted channel.",
-            )
-            ypp_col4.metric(
-                "YPP Watch Hours Threshold",
-                f"{_YPP_WATCH_HOURS_THRESHOLD:,} hrs",
-                help="YouTube Partner Program requires 3,000 valid public watch hours in the last 365 days.",
-            )
-            st.progress(min(est_qualifying / _YPP_WATCH_HOURS_THRESHOLD, 1.0))
-            if fixed_data_source:
-                st.info(
-                    "The simulated selection contains no promotion watch-time rows.",
-                    icon="ℹ",
-                )
-            else:
-                st.info(
-                    "ADVERTISING watch time data not yet available. "
-                    "Run the fetch job to populate `video_traffic_source_metrics` — "
-                    "qualifying hours will then also net out promotion watch time.",
-                    icon="ℹ",
-                )
-                st.caption(
-                    "⚠ Est. qualifying above excludes Shorts but not promotion watch time yet. "
-                    "For the exact YPP-eligible count, check **YouTube Studio → Earn**."
-                )
-
-            st.markdown("---")
-            st.markdown("**12-Month Growth Target: 4,000 hrs**")
-            bon_c1, bon_c2, bon_c3 = st.columns(3)
-            bon_c1.metric("Est. Qualifying Hours", f"{est_qualifying:,.0f} hrs")
-            bon_c2.metric(
-                "12-Month Target",
-                f"{_BONUS_THRESHOLD:,} hrs",
-                help="Internal growth target: 4,000 qualifying watch hours within 12 months of channel launch.",
-            )
-            _gap_4k = max(_BONUS_THRESHOLD - est_qualifying, 0.0)
-            bon_c3.metric(
-                "Gap to Target",
-                f"{_gap_4k:,.0f} hrs remaining" if _gap_4k > 0 else "Target reached ✅",
-            )
-            st.progress(min(est_qualifying / _BONUS_THRESHOLD, 1.0))
 
     # --- Sidebar filters ---
     all_campaigns = sorted({m.campaign for m in base_metrics if m.campaign})
@@ -1553,19 +1406,10 @@ def render(
             icon="ℹ️",
         )
 
-    # --- Projections (live data only) ---
-    if source_mode == "Live Data" and has_real_data and total_watch_hrs > 0:
-        # Use the same trailing-year promotion and Shorts exclusions as the YPP panel,
-        # rather than applying the all-time per-video mix to recent daily rates.
-        _qual_ratio_proj = est_qualifying / max(total_365, 1.0)
-        _render_projections(
-            db_path, _qual_ratio_proj, channel, as_of=effective_as_of
-        )
-
     # --- Charts ---
     st.subheader("Charts")
     chart_tabs = st.tabs([
-        "Organic vs Promotion", "Qualifying Hours Trend",
+        "Organic vs Promotion", "Weekly Qualifying Hours",
         "Cost vs Hours", "Bubble",
         "Top 25 Videos", "Worst Promotions",
     ])
